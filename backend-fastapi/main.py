@@ -1,27 +1,39 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Body
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi import Body
 import requests
 import datetime
 import os
 from dotenv import load_dotenv
+import csv
 import google.generativeai as genai
 
+
 # --------------------------
-# 0) 환경변수 로드
+# 0) 환경변수 로드 (.env 경로 명확히 지정)
 # --------------------------
-load_dotenv()
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ENV_PATH = os.path.join(BASE_DIR, ".env")
+load_dotenv(ENV_PATH)
+
 WEATHER_API_KEY = os.getenv("WEATHER_API_KEY")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-# Gemini 설정
-genai.configure(api_key=GEMINI_API_KEY)
-model = genai.GenerativeModel("gemini-1.5-flash")
+print("Loaded WEATHER_API_KEY:", WEATHER_API_KEY)
+print("Loaded GEMINI_API_KEY:", GEMINI_API_KEY)
 
-# FastAPI App
+
+# --------------------------
+# 1) Gemini 설정
+# --------------------------
+genai.configure(api_key=GEMINI_API_KEY)
+model = genai.GenerativeModel("models/gemini-2.5-flash")
+
+
+# --------------------------
+# FastAPI App & CORS
+# --------------------------
 app = FastAPI()
 
-# CORS 설정
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -30,8 +42,38 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 # --------------------------
-# 1) 기상청 기준시간 계산
+# KNIME 결과 CSV(JSON처럼 생긴 파일) 읽기 함수
+# --------------------------
+def load_filtered_food():
+    """
+    KNIME CSV Writer가 저장한 filtered_food.json 파일 읽기
+    - 실제로는 CSV 구조이므로 csv.DictReader로 읽어야 함
+    """
+    path = os.path.join(BASE_DIR, "dataset", "filtered_food.json")
+
+    result = []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                # temperature는 숫자로 변환
+                if "temperature" in row:
+                    try:
+                        row["temperature"] = int(row["temperature"])
+                    except:
+                        pass
+                result.append(row)
+    except FileNotFoundError:
+        print("[WARNING] filtered_food.json 파일을 찾을 수 없습니다.")
+        return []
+
+    return result
+
+
+# --------------------------
+# 2) 기상청 기준 시간 계산
 # --------------------------
 def get_base_time():
     now = datetime.datetime.now()
@@ -44,13 +86,13 @@ def get_base_time():
         if hour >= bt:
             return now.strftime("%Y%m%d"), f"{bt:02}00"
 
-    # 새벽 0~1시는 전날 23시로 처리
+    # 새벽 0~1시 → 전날 23시 사용
     yesterday = now - datetime.timedelta(days=1)
     return yesterday.strftime("%Y%m%d"), "2300"
 
 
 # --------------------------
-# 2) 날씨 불러오기 API
+# 3) 날씨 데이터 API
 # --------------------------
 @app.get("/weather")
 def get_weather(nx: int = 73, ny: int = 134):
@@ -71,7 +113,7 @@ def get_weather(nx: int = 73, ny: int = 134):
 
     response = requests.get(url, params=params)
     print("REQUEST URL:", response.url)
-    print("RAW RESPONSE:", response.text)
+    print("RAW WEATHER RESPONSE:", response.text)
 
     try:
         data = response.json()
@@ -116,7 +158,7 @@ def get_weather(nx: int = 73, ny: int = 134):
 
 
 # --------------------------
-# 3) Gemini 메뉴 추천 API
+# 4) 최종 메뉴 추천 API (KNIME + Gemini)
 # --------------------------
 @app.post("/recommend")
 def recommend_meal(payload: dict = Body(...)):
@@ -125,6 +167,10 @@ def recommend_meal(payload: dict = Body(...)):
     sky = payload.get("sky")
     rain = payload.get("rain")
 
+    # 🔥 KNIME에서 필터링된 음식 데이터 불러오기
+    knime_foods = load_filtered_food()
+
+    # Gemini로 보낼 기본 prompt
     prompt = f"""
     너는 한국 음식을 추천하는 식사 추천 AI야.
 
@@ -133,10 +179,21 @@ def recommend_meal(payload: dict = Body(...)):
     - 하늘 상태: {sky}
     - 강수 형태: {rain}
 
-    위 날씨를 고려하여 먹기 좋은 한국 음식 메뉴 3개를 추천해줘.
+    KNIME 필터링 결과(현재 날씨에 맞는 음식 후보):
+    {knime_foods}
+
+    위 음식 데이터 중에서 오늘 날씨에 가장 잘 맞는 메뉴 3개를 추천해줘.
     각 메뉴는 한 줄 설명과 함께 알려줘.
     """
 
-    response = model.generate_content(prompt)
+    print("Sending prompt to Gemini...")
 
-    return {"recommendation": response.text}
+    try:
+        response = model.generate_content(prompt)
+    except Exception as e:
+        return {"error": "Gemini 호출 실패", "detail": str(e)}
+
+    return {
+        "filtered_candidates": knime_foods,
+        "recommendation": response.text,
+    }
